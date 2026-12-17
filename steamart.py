@@ -3,8 +3,11 @@
 import argparse
 import json
 import re
+import shutil
 import struct
+import subprocess
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -67,6 +70,126 @@ def load_games(path):
     return games
 
 
+def parse_raw(data):
+    """Parse keeping every byte, so the file can be written back unchanged."""
+    pos = 0
+
+    def read_string():
+        nonlocal pos
+        end = data.index(b"\x00", pos)
+        value = data[pos:end]
+        pos = end + 1
+        return value
+
+    def read_map():
+        nonlocal pos
+        items = []
+        while True:
+            kind = data[pos]
+            pos += 1
+            if kind == 0x08:
+                return items
+            key = read_string()
+            if kind == 0x00:
+                value = read_map()
+            elif kind == 0x01:
+                value = read_string()
+            elif kind in (0x02, 0x07):
+                size = 4 if kind == 0x02 else 8
+                value = data[pos:pos + size]
+                pos += size
+            else:
+                raise ValueError(f"unknown field type {kind:#x} at byte {pos}")
+            items.append([kind, key, value])
+
+    return read_map()
+
+
+def dump_raw(items):
+    out = bytearray()
+    for kind, key, value in items:
+        out += bytes([kind]) + key + b"\x00"
+        if kind == 0x00:
+            out += dump_raw(value)
+        elif kind == 0x01:
+            out += value + b"\x00"
+        else:
+            out += value
+    return bytes(out) + b"\x08"
+
+
+def shortcut_entries(root):
+    for _, key, value in root:
+        if key.lower() == b"shortcuts":
+            for _, _, fields in value:
+                lookup = {f[1].lower(): f for f in fields}
+                if b"appid" in lookup:
+                    appid = int.from_bytes(lookup[b"appid"][2], "little")
+                    yield appid, fields, lookup.get(b"icon")
+
+
+def is_image(value):
+    path = Path(value)
+    return path.suffix.lower() in (".png", ".jpg", ".jpeg", ".ico") and path.is_file()
+
+
+def appids_with_icons(path):
+    return {appid for appid, _, icon in shortcut_entries(parse_raw(path.read_bytes()))
+            if icon and is_image(icon[2].decode(errors="replace").strip('"'))}
+
+
+def find_icon_file(folder, appid):
+    path = folder / f"{appid}_icon.png"
+    return path if path.exists() else None
+
+
+def save_icons(path, folder):
+    data = path.read_bytes()
+    root = parse_raw(data)
+    if dump_raw(root) != data:
+        print("shortcuts.vdf has an unexpected format, not touching it. Icons not set.")
+        return
+    have = appids_with_icons(path)
+    changed = 0
+    for appid, fields, icon in shortcut_entries(root):
+        file = find_icon_file(folder, appid)
+        if appid in have or not file:
+            continue
+        value = str(file).encode()
+        if icon:
+            icon[2] = value
+        else:
+            fields.append([0x01, b"icon", value])
+        changed += 1
+    if not changed:
+        return
+    shutil.copy2(path, path.with_name("shortcuts.vdf.bak"))
+    temp = path.with_name("shortcuts.vdf.tmp")
+    temp.write_bytes(dump_raw(root))
+    temp.replace(path)
+    print(f"Set {changed} icon(s). Backup saved as shortcuts.vdf.bak")
+
+
+def steam_is_running():
+    return subprocess.run(["pgrep", "-x", "steam"], capture_output=True).returncode == 0
+
+
+def close_steam(timeout=60):
+    print("Closing Steam...")
+    subprocess.run(["steam", "-shutdown"], capture_output=True)
+    deadline = time.monotonic() + timeout
+    while steam_is_running():
+        if time.monotonic() > deadline:
+            sys.exit("Steam didn't close. Exit it manually (Steam > Exit) and try again.")
+        time.sleep(1)
+
+
+def open_steam():
+    print("Opening Steam...")
+    subprocess.Popen(["steam"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     start_new_session=True)
+
+
 API = "https://www.steamgriddb.com/api/v2"
 
 
@@ -104,7 +227,7 @@ def has_art(folder, stem):
 
 def find_image(endpoint, params, game_id, key):
     mimes = [("image/png", ".png")]
-    if endpoint != "logos":
+    if endpoint not in ("logos", "icons"):
         mimes.append(("image/jpeg", ".jpg"))
     for mime, ext in mimes:
         query = urllib.parse.urlencode({**params, "types": "static", "mimes": mime})
@@ -123,8 +246,9 @@ def download(url, dest):
     temp.replace(dest)
 
 
-def fetch_art(game_id, appid, folder, key):
-    for label, suffix, endpoint, params in ART:
+def fetch_art(game_id, appid, folder, key, need_icon):
+    art = ART + ([("icon", "_icon", "icons", {})] if need_icon else [])
+    for label, suffix, endpoint, params in art:
         stem = f"{appid}{suffix}"
         if has_art(folder, stem):
             print(f"    {label}: already exists")
@@ -171,7 +295,7 @@ def load_overrides():
     return data
 
 
-def run(games, folder, dry):
+def run(games, folder, dry, have_icons):
     if not dry:
         folder.mkdir(exist_ok=True)
     key = load_api_key()
@@ -180,14 +304,15 @@ def run(games, folder, dry):
         if appid is None:
             print(f"{name}\n  no appid in shortcuts.vdf, skipping\n")
             continue
-        if all(has_art(folder, f"{appid}{a[1]}") for a in ART):
+        need_icon = appid not in have_icons
+        if not need_icon and all(has_art(folder, f"{appid}{a[1]}") for a in ART):
             print(f"{name}\n  already has all artwork, skipping\n")
             continue
         if name in overrides:
             game_id = overrides[name]
             print(f"{name}\n  match:  id {game_id} (from overrides.json)")
             if not dry:
-                fetch_art(game_id, appid, folder, key)
+                fetch_art(game_id, appid, folder, key, need_icon)
             print()
             continue
         query = clean_name(name)
@@ -207,7 +332,7 @@ def run(games, folder, dry):
         if match:
             print(f"  match:  {match['name']} (id {match['id']})")
             if not dry:
-                fetch_art(match["id"], appid, folder, key)
+                fetch_art(match["id"], appid, folder, key, need_icon)
             print()
         elif results:
             print("  no confident match, skipping. Candidates:")
@@ -224,10 +349,19 @@ def main():
                         help="show what each game matches, download nothing")
     args = parser.parse_args()
     path = find_shortcuts_file()
-    games = load_games(path)
-    run(games, path.parent / "grid", args.dry_run)
-    if not args.dry_run:
-        print("Done. Fully exit and reopen Steam to see new artwork.")
+    if args.dry_run:
+        run(load_games(path), path.parent / "grid", True, appids_with_icons(path))
+        return
+    load_api_key()  # fail on a missing key before closing Steam
+    load_overrides()
+    if steam_is_running():
+        close_steam()
+    try:
+        folder = path.parent / "grid"
+        run(load_games(path), folder, False, appids_with_icons(path))
+        save_icons(path, folder)
+    finally:
+        open_steam()
 
 
 if __name__ == "__main__":
