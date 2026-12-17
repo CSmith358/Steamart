@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Match non-Steam games to SteamGridDB entries. Read-only for now."""
+"""Add SteamGridDB artwork to your non-Steam games in Steam."""
 import argparse
 import json
 import re
@@ -88,9 +88,66 @@ def clean_name(name):
     return " ".join(name.split())
 
 
+# label, filename suffix, API endpoint, extra query parameters
+ART = [
+    ("poster", "p", "grids", {"dimensions": "600x900"}),
+    ("grid", "", "grids", {"dimensions": "460x215,920x430"}),
+    ("hero", "_hero", "heroes", {}),
+    ("logo", "_logo", "logos", {}),
+]
+
+
+def has_art(folder, stem):
+    exts = (".png", ".jpg", ".jpeg", ".webp")
+    return any((folder / (stem + ext)).exists() for ext in exts)
+
+
+def find_image(endpoint, params, game_id, key):
+    mimes = [("image/png", ".png")]
+    if endpoint != "logos":
+        mimes.append(("image/jpeg", ".jpg"))
+    for mime, ext in mimes:
+        query = urllib.parse.urlencode({**params, "types": "static", "mimes": mime})
+        results = api_get(f"{endpoint}/game/{game_id}?{query}", key)
+        if results:
+            return results[0]["url"], ext
+    return None
+
+
+def download(url, dest):
+    request = urllib.request.Request(url, headers={"User-Agent": "steamart/0.1"})
+    with urllib.request.urlopen(request, timeout=30) as response:
+        data = response.read()
+    temp = dest.with_name(dest.name + ".part")
+    temp.write_bytes(data)
+    temp.replace(dest)
+
+
+def fetch_art(game_id, appid, folder, key):
+    for label, suffix, endpoint, params in ART:
+        stem = f"{appid}{suffix}"
+        if has_art(folder, stem):
+            print(f"    {label}: already exists")
+            continue
+        try:
+            found = find_image(endpoint, params, game_id, key)
+            if not found:
+                print(f"    {label}: none available")
+                continue
+            url, ext = found
+            download(url, folder / (stem + ext))
+            print(f"    {label}: saved {stem + ext}")
+        except (urllib.error.URLError, TimeoutError) as e:
+            print(f"    {label}: failed ({e})")
+
+
 def search(query, key):
+    return api_get(f"search/autocomplete/{urllib.parse.quote(query, safe='')}", key)
+
+
+def api_get(path, key):
     request = urllib.request.Request(
-        f"{API}/search/autocomplete/{urllib.parse.quote(query, safe='')}",
+        f"{API}/{path}",
         headers={"Authorization": f"Bearer {key}", "User-Agent": "steamart/0.1"},
     )
     with urllib.request.urlopen(request, timeout=15) as response:
@@ -114,12 +171,24 @@ def load_overrides():
     return data
 
 
-def dry_run(games):
+def run(games, folder, dry):
+    if not dry:
+        folder.mkdir(exist_ok=True)
     key = load_api_key()
     overrides = load_overrides()
-    for name, _ in games:
+    for name, appid in games:
+        if appid is None:
+            print(f"{name}\n  no appid in shortcuts.vdf, skipping\n")
+            continue
+        if all(has_art(folder, f"{appid}{a[1]}") for a in ART):
+            print(f"{name}\n  already has all artwork, skipping\n")
+            continue
         if name in overrides:
-            print(f"{name}\n  match:  id {overrides[name]} (from overrides.json)\n")
+            game_id = overrides[name]
+            print(f"{name}\n  match:  id {game_id} (from overrides.json)")
+            if not dry:
+                fetch_art(game_id, appid, folder, key)
+            print()
             continue
         query = clean_name(name)
         print(f"{name}\n  search: {query}")
@@ -136,7 +205,10 @@ def dry_run(games):
         wanted = normalize(query)
         match = next((r for r in results if wanted and normalize(r["name"]) == wanted), None)
         if match:
-            print(f"  match:  {match['name']} (id {match['id']})\n")
+            print(f"  match:  {match['name']} (id {match['id']})")
+            if not dry:
+                fetch_art(match["id"], appid, folder, key)
+            print()
         elif results:
             print("  no confident match, skipping. Candidates:")
             for r in results[:5]:
@@ -153,11 +225,9 @@ def main():
     args = parser.parse_args()
     path = find_shortcuts_file()
     games = load_games(path)
-    if args.dry_run:
-        return dry_run(games)
-    print(f"{path}\n{len(games)} non-Steam game(s)\n")
-    for name, appid in games:
-        print(f"{appid if appid is not None else 'no appid':<12} {name}")
+    run(games, path.parent / "grid", args.dry_run)
+    if not args.dry_run:
+        print("Done. Fully exit and reopen Steam to see new artwork.")
 
 
 if __name__ == "__main__":
