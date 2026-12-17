@@ -42,6 +42,7 @@ To pick a match yourself, create `overrides.json` with the game's name in Steam 
 
 ## Notes
 
-- Tested on Linux Mint 22.3 with 5 non-Steam games
-- Expects Steam at `~/.steam/steam` with one user account. Flatpak Steam is not supported
 - Built with AI assistance
+- Tested on Linux Mint 22.3 with 5 non-Steam games.
+- If the game cannot be found on [SteamGridDB](https://www.steamgriddb.com), it will skip it.
+- Expects Steam at `~/.steam/steam` with one user account. Flatpak Steam will not work.
